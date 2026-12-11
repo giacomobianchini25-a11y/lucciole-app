@@ -33,7 +33,7 @@ import {
   Clock, Plus, X, Trash2, Pencil, ClipboardList, Save, CheckSquare, CheckCircle2,
   Undo2, Users, CalendarDays, Wrench, ClipboardCheck, Wallet, Coffee, PenTool,
   Eraser, ArrowLeft, Printer, MessageCircle, Copy, History, Hand, ShoppingCart,
-  Calculator, Bell, UserPlus, FileText, Sun, Home as HomeIcon, Phone, RefreshCw, ChevronUp, ChevronDown
+  Calculator, Bell, UserPlus, FileText, Sun, Home as HomeIcon, Phone, RefreshCw, ChevronUp, ChevronDown, Map as MapIcon, ExternalLink
 } from 'lucide-react';
 
 const ICON_MAP = {
@@ -47,7 +47,7 @@ const ICON_MAP = {
   'whatsapp': MessageCircle, 'copy': Copy, 'history': History, 'hand': Hand,
   'cart': ShoppingCart, 'calculator': Calculator, 'bell': Bell, 'user-plus': UserPlus,
   'file-text': FileText, 'sun': Sun, 'home': HomeIcon, 'phone': Phone, 'refresh': RefreshCw,
-  'chevron-up': ChevronUp, 'chevron-down': ChevronDown
+  'chevron-up': ChevronUp, 'chevron-down': ChevronDown, 'map': MapIcon, 'external': ExternalLink
 };
 
 const Icon = ({ name, size = 20, className = '', strokeWidth = 2.5 }) => {
@@ -84,6 +84,7 @@ const SECTIONS = [
   { id: 'lavori', label: 'Lavori e manutenzioni', sub: 'Da fare e cose rotte', icon: 'wrench', tile: 'bg-orange-600', roles: STAFF },
   { id: 'turni', label: 'Turni', sub: 'Settimana e comunicazioni', icon: 'calendar', tile: 'bg-cyan-700', roles: STAFF },
   { id: 'checklist', label: 'Check-list', sub: 'Controlli periodici', icon: 'clipboard-check', tile: 'bg-emerald-600', roles: STAFF },
+  { id: 'mappa', label: 'Mappa del villaggio', sub: 'Telecamere, estintori, piscina...', icon: 'map', tile: 'bg-gradient-to-r from-teal-600 to-emerald-500', wide: true, roles: STAFF },
   { id: 'economia', label: 'Economia', sub: 'Scadenze, dipendenti, LUL', icon: 'wallet', tile: 'bg-slate-800', roles: MANAGERS }
 ];
 
@@ -334,6 +335,7 @@ function checkStatus(c, today) {
   else if (daysLeft <= warn) state = 'soon';
   return { state, due, daysLeft, never: false };
 }
+
 // ============================================================
 //  SCADENZE (corsi, visite, contratti...)
 // ============================================================
@@ -1238,6 +1240,7 @@ function MeetingPage({ items, role, onBack }) {
     </PageShell>
   );
 }
+
 // ============================================================
 //  LAVORI E MANUTENZIONI
 // ============================================================
@@ -2419,6 +2422,7 @@ function DeadlinesTab({ deadlines, employees, today }) {
     </div>
   );
 }
+
 // ---------- LUL ----------
 function LulCell({ value, tone, allowRest, allowMark, marked, label, onCommit, onMark }) {
   const show = (v) => (v === undefined || v === null ? '' : String(normCode(v)).replace('.', ','));
@@ -2930,6 +2934,182 @@ function ContactsModal({ contacts, isManager, onClose }) {
 }
 
 // ============================================================
+//  MAPPA 3D DEL VILLAGGIO
+//  La scena 3D sta in VillageMap.jsx (si carica solo quando si apre la Mappa).
+//  I punti (telecamere, estintori...) si salvano in Firestore, collezione "mapPins".
+// ============================================================
+const VillageMap = React.lazy(() => import('./VillageMap.jsx'));
+
+const PIN_TYPES = {
+  telecamera: { label: 'Telecamera', emoji: '📷', color: '#2563eb' },
+  estintore: { label: 'Estintore', emoji: '🧯', color: '#dc2626' },
+  piscina: { label: 'Piscina / centralina', emoji: '🏊', color: '#0891b2' },
+  quadro: { label: 'Quadro elettrico', emoji: '⚡', color: '#d97706' },
+  acqua: { label: 'Acqua / idrante', emoji: '🚰', color: '#0284c7' },
+  gas: { label: 'Gas', emoji: '🔥', color: '#ea580c' },
+  rete: { label: 'Wi-Fi / rete', emoji: '📶', color: '#7c3aed' },
+  soccorso: { label: 'Primo soccorso', emoji: '⛑️', color: '#16a34a' },
+  altro: { label: 'Altro', emoji: '📍', color: '#475569' }
+};
+const PIN_MAP_STYLES = Object.fromEntries(Object.entries(PIN_TYPES).map(([k, v]) => [k, { emoji: v.emoji, color: v.color }]));
+
+// Accetta solo collegamenti web (mai "javascript:" e simili); aggiunge https:// se manca
+function safeUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const withProto = /^[a-z][a-z0-9+.-]*:/i.test(s) ? s : `https://${s}`;
+  try {
+    const u = new URL(withProto);
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : '';
+  } catch { return ''; }
+}
+
+const CHECK_STATE_LABEL = { overdue: 'In ritardo', due: 'Da fare oggi', soon: 'In scadenza', ok: 'In regola', off: 'Fuori periodo' };
+const CHECK_STATE_COLOR = { overdue: 'bg-red-600 text-white', due: 'bg-orange-500 text-white', soon: 'bg-yellow-300 text-slate-900', ok: 'bg-emerald-600 text-white', off: 'bg-slate-200 text-slate-600' };
+
+function PinFormModal({ initial, spot, checks, onClose }) {
+  const [type, setType] = useState((initial && initial.type) || 'telecamera');
+  const [name, setName] = useState((initial && initial.name) || '');
+  const [note, setNote] = useState((initial && initial.note) || '');
+  const [url, setUrl] = useState((initial && initial.url) || '');
+  const [checkId, setCheckId] = useState((initial && initial.checkId) || '');
+  const [saving, setSaving] = useState(false);
+  const urlOk = !url.trim() || !!safeUrl(url);
+
+  const save = async () => {
+    if (saving || !urlOk) return;
+    setSaving(true);
+    try {
+      const data = { type, name: name.trim() || PIN_TYPES[type].label, note: note.trim(), url: safeUrl(url), checkId: checkId || '' };
+      if (initial) await updateDoc(doc(db, 'mapPins', initial.id), data);
+      else await addDoc(collection(db, 'mapPins'), { ...data, x: spot.x, z: spot.z, createdAt: Date.now() });
+      onClose();
+    } catch (e) { alert(`Non sono riuscito a salvare: ${e.message}`); setSaving(false); }
+  };
+
+  return (
+    <Modal onClose={onClose} z="z-[400]">
+      <ModalHeader title={initial ? 'Modifica punto' : 'Nuovo punto'} subtitle="Appare sulla mappa 3D" onClose={onClose} />
+      <div className="p-5 sm:p-6 space-y-4 overflow-y-auto">
+        <div>
+          <span className={LABEL}>Che cos'è</span>
+          <div className="flex flex-wrap gap-2">
+            {Object.entries(PIN_TYPES).map(([k, v]) => (
+              <button key={k} type="button" onClick={() => setType(k)} className={`px-3 py-2 rounded-2xl font-black text-xs border-2 flex items-center gap-2 active:scale-95 ${type === k ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'}`}>
+                <span className="text-base">{v.emoji}</span>{v.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <label className="block"><span className={LABEL}>Nome</span>
+          <input className={INPUT} value={name} onChange={(e) => setName(e.target.value)} placeholder={`Es. ${PIN_TYPES[type].label} reception`} />
+        </label>
+        <label className="block"><span className={LABEL}>Note (dove si trova, cosa fare, codici non segreti)</span>
+          <textarea className={INPUT} rows={3} value={note} onChange={(e) => setNote(e.target.value)} />
+        </label>
+        <label className="block"><span className={LABEL}>Collegamento (pagina web del sistema, es. telecamere o centralina)</span>
+          <input className={INPUT} value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://..." inputMode="url" autoCapitalize="none" />
+          {!urlOk && <span className="text-red-600 text-[11px] font-black px-2">Collegamento non valido: deve iniziare con http o https.</span>}
+          <span className="text-[10px] font-bold text-slate-400 px-2 block mt-1">Non scrivere qui le password: tutto il personale può leggere questa scheda.</span>
+        </label>
+        <label className="block"><span className={LABEL}>Controllo collegato (facoltativo)</span>
+          <select className={INPUT} value={checkId} onChange={(e) => setCheckId(e.target.value)}>
+            <option value="">Nessuno</option>
+            {checks.map((c) => <option key={c.id} value={c.id}>{c.title}</option>)}
+          </select>
+        </label>
+        <button type="button" onClick={save} disabled={saving || !urlOk} className={BTN_PRIMARY}>{saving ? 'Salvo...' : 'Salva'}</button>
+      </div>
+    </Modal>
+  );
+}
+
+function MapPage({ pins, checks, isManager, today, onBack, onGoChecklist }) {
+  const [editMode, setEditMode] = useState(false);
+  const [selectedId, setSelectedId] = useState(null);
+  const [form, setForm] = useState(null); // { initial } oppure { spot }
+  const selected = pins.find((p) => p.id === selectedId) || null;
+  const linked = selected && selected.checkId ? checks.find((c) => c.id === selected.checkId) : null;
+  const linkedStatus = linked ? checkStatus(linked, today) : null;
+  const link = selected ? safeUrl(selected.url) : '';
+
+  const onGround = useCallback((x, z) => { if (isManager) setForm({ spot: { x, z } }); }, [isManager]);
+  const onPinMove = useCallback(async (pin, x, z) => {
+    try { await updateDoc(doc(db, 'mapPins', pin.id), { x, z }); } catch (e) { alert(`Non sono riuscito a spostare il punto: ${e.message}`); }
+  }, []);
+  const remove = async () => {
+    if (!selected || !confirm(`Eliminare «${selected.name}» dalla mappa?`)) return;
+    try { await deleteDoc(doc(db, 'mapPins', selected.id)); setSelectedId(null); } catch (e) { alert(`Errore: ${e.message}`); }
+  };
+
+  return (
+    <PageShell
+      title="Mappa"
+      subtitle="Il villaggio in 3D"
+      onBack={onBack}
+      wide
+      right={isManager && (
+        <button
+          onClick={() => { setEditMode((v) => !v); setSelectedId(null); }}
+          className={`px-4 py-3 rounded-full font-black text-[10px] uppercase tracking-widest active:scale-95 transition-all flex items-center gap-2 ${editMode ? 'bg-yellow-400 text-black' : 'bg-white/10 text-white hover:bg-white/20'}`}
+        >
+          <Icon name="pencil" size={16} /> {editMode ? 'Fine modifica' : 'Modifica mappa'}
+        </button>
+      )}
+    >
+      {editMode && (
+        <div className="anim-rise bg-yellow-50 border-l-4 border-yellow-400 rounded-xl p-4 text-sm font-bold text-slate-700">
+          Modifica attiva: <b>tocca il terreno</b> per aggiungere un punto, <b>trascina</b> un punto per spostarlo, toccalo per modificarlo o eliminarlo.
+        </div>
+      )}
+      <div className="relative h-[calc(100vh-11rem)] min-h-[420px] rounded-3xl overflow-hidden shadow-xl border-4 border-white bg-sky-100">
+        <React.Suspense fallback={<div className="absolute inset-0 flex items-center justify-center font-black text-slate-500">Carico la mappa...</div>}>
+          <VillageMap pins={pins} pinTypes={PIN_MAP_STYLES} editMode={editMode} selectedId={selectedId} onPinClick={(p) => setSelectedId(p.id)} onGround={onGround} onPinMove={onPinMove} />
+        </React.Suspense>
+
+        {pins.length === 0 && !editMode && (
+          <div className="absolute left-3 top-3 right-20 bg-white/90 rounded-2xl p-3 text-xs font-bold text-slate-600 shadow">
+            {isManager ? 'Nessun punto ancora: premi «Modifica mappa» e tocca il terreno per aggiungere telecamere, estintori e altro.' : 'Nessun punto sulla mappa per ora.'}
+          </div>
+        )}
+
+        {selected && (
+          <div className="absolute left-3 right-3 bottom-3 sm:right-auto sm:w-96 bg-white rounded-3xl shadow-2xl p-4 space-y-3 anim-rise" style={{ zIndex: 20 }}>
+            <div className="flex items-start gap-3">
+              <div className="w-12 h-12 rounded-full flex items-center justify-center text-2xl flex-shrink-0" style={{ background: (PIN_TYPES[selected.type] || PIN_TYPES.altro).color }}>{(PIN_TYPES[selected.type] || PIN_TYPES.altro).emoji}</div>
+              <div className="min-w-0 flex-1">
+                <p className="font-black text-lg leading-tight text-slate-900">{selected.name}</p>
+                <p className="text-[10px] font-black uppercase tracking-widest text-slate-400">{(PIN_TYPES[selected.type] || PIN_TYPES.altro).label}</p>
+              </div>
+              <button onClick={() => setSelectedId(null)} aria-label="Chiudi" className="text-slate-400 hover:text-red-500 p-1"><Icon name="x" size={26} /></button>
+            </div>
+            {selected.note && <p className="text-sm font-bold text-slate-600 whitespace-pre-wrap">{selected.note}</p>}
+            {linked && (
+              <button onClick={onGoChecklist} className="w-full text-left bg-slate-50 rounded-2xl p-3 flex items-center justify-between gap-2 active:scale-95">
+                <span className="min-w-0"><span className="block text-[10px] font-black uppercase text-slate-400">Controllo collegato</span><span className="block font-black text-sm text-slate-800 truncate">{linked.title}</span></span>
+                <span className={`px-3 py-1 rounded-full text-[10px] font-black uppercase flex-shrink-0 ${CHECK_STATE_COLOR[linkedStatus.state]}`}>{CHECK_STATE_LABEL[linkedStatus.state]}</span>
+              </button>
+            )}
+            {link && (
+              <a href={link} target="_blank" rel="noopener noreferrer" className="w-full bg-blue-600 text-white p-4 rounded-2xl font-black uppercase text-sm flex items-center justify-center gap-2 active:scale-95">
+                <Icon name="external" size={18} /> Apri collegamento
+              </a>
+            )}
+            {isManager && (
+              <div className="flex gap-2">
+                <button onClick={() => setForm({ initial: selected })} className={`${BTN_SOFT} flex-1`}><Icon name="pencil" size={16} /> Modifica</button>
+                <button onClick={remove} className={`${BTN_SOFT} flex-1 !text-red-600`}><Icon name="trash" size={16} /> Elimina</button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      {form && <PinFormModal initial={form.initial} spot={form.spot} checks={checks} onClose={() => setForm(null)} />}
+    </PageShell>
+  );
+}
+
+// ============================================================
 //  HOME  (grandi tasti, uno per sezione)
 // ============================================================
 function Home({ role, sections, badges, onOpen, onLogout, dataError, canInstall, onInstall, iosTip, onDismissTip }) {
@@ -2969,7 +3149,7 @@ function Home({ role, sections, badges, onOpen, onLogout, dataError, canInstall,
               <button
                 key={s.id}
                 onClick={() => onOpen(s.id)}
-                className={`${s.tile} relative text-white rounded-[2.5rem] p-5 sm:p-7 min-h-[11rem] sm:min-h-[15rem] flex flex-col justify-between text-left shadow-xl border-b-8 border-black/25 active:scale-95 hover:-translate-y-1 transition-all`}
+                className={`${s.tile} ${s.wide ? 'col-span-2 lg:col-span-3 min-h-[8rem] sm:min-h-[9rem]' : 'min-h-[11rem] sm:min-h-[15rem]'} relative text-white rounded-[2.5rem] p-5 sm:p-7 flex flex-col justify-between text-left shadow-xl border-b-8 border-black/25 active:scale-95 hover:-translate-y-1 transition-all`}
               >
                 <div className="flex justify-between items-start">
                   <div className="bg-white/20 p-3 sm:p-4 rounded-2xl"><Icon name={s.icon} size={34} /></div>
@@ -3001,6 +3181,7 @@ export default function App() {
   const [meetingItems, setMeetingItems] = useState([]);
   const [deadlines, setDeadlines] = useState([]);
   const [contacts, setContacts] = useState([]);
+  const [mapPins, setMapPins] = useState([]);
   const [showContacts, setShowContacts] = useState(false);
   const [dataError, setDataError] = useState('');
   const [installEvt, setInstallEvt] = useState(null);
@@ -3027,7 +3208,7 @@ export default function App() {
   // Dati condivisi: ogni ruolo legge solo ciò che può vedere
   useEffect(() => {
     setDataError('');
-    if (!role) { setWorks([]); setChecks([]); setMeetingItems([]); setDeadlines([]); setContacts([]); setShowContacts(false); return undefined; }
+    if (!role) { setWorks([]); setChecks([]); setMeetingItems([]); setDeadlines([]); setContacts([]); setMapPins([]); setShowContacts(false); return undefined; }
     const unsubs = [];
     const sub = (name, setter) => {
       unsubs.push(onSnapshot(
@@ -3036,7 +3217,7 @@ export default function App() {
         (e) => { console.error(name, e); setDataError(`${name}: ${e.message}`); }
       ));
     };
-    if (STAFF.includes(role)) { sub('works', setWorks); sub('checks', setChecks); sub('meetingItems', setMeetingItems); sub('contacts', setContacts); }
+    if (STAFF.includes(role)) { sub('works', setWorks); sub('checks', setChecks); sub('meetingItems', setMeetingItems); sub('contacts', setContacts); sub('mapPins', setMapPins); }
     if (MANAGERS.includes(role)) sub('deadlines', setDeadlines);
     return () => unsubs.forEach((u) => u());
   }, [role]);
@@ -3133,6 +3314,7 @@ export default function App() {
     case 'lavori': page = <WorksPage works={works} role={role} isManager={isManager} onBack={back} />; break;
     case 'turni': page = <ShiftsPage isManager={isManager} today={today} onBack={back} />; break;
     case 'checklist': page = <ChecklistPage checks={checks} role={role} isManager={isManager} today={today} onBack={back} />; break;
+    case 'mappa': page = <MapPage pins={mapPins} checks={checks} isManager={isManager} today={today} onBack={back} onGoChecklist={() => openSection('checklist')} />; break;
     case 'economia': page = isManager ? <EconomiaPage deadlines={deadlines} today={today} onBack={back} /> : null; break;
     default: page = <Home role={role} sections={sections} badges={badges} onOpen={openSection} onLogout={handleLogout} dataError={dataError} canInstall={!!installEvt} onInstall={installApp} iosTip={iosTip} onDismissTip={dismissIosTip} />;
   }
